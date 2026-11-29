@@ -7,7 +7,12 @@ Lambda Authorizer — `email` comes from the verified token
 edit their own subscriptions. The body must still include the original
 `subscriptionId` to identify the record, plus every field (existing values
 included) since this replaces the item rather than patching individual
-attributes.
+attributes. The one exception is `createdAt`: the stored value is always
+kept and any `createdAt` in the body is ignored, so edits and pauses don't
+move the subscription in the newest-first list.
+
+A deleted subscription (see SubscriptionStatus.DELETED) answers 404, the
+same as a missing one, so an edit can't bring it back.
 
 Changing `categories` cascades: every transaction linked to the
 subscription (Transaction.subscriptionId), pending or settled, gets the new
@@ -17,11 +22,19 @@ as before.
 """
 import json
 import traceback
+from datetime import datetime
 
 import msgspec
 
 from http_utils import get_authenticated_email, json_response
-from subscription import cascade_categories, get_subscriptions_table, parse_subscription, put_subscription
+from subscription import (
+    SubscriptionStatus,
+    cascade_categories,
+    get_subscriptions_table,
+    parse_subscription,
+    put_subscription,
+    replace_subscription,
+)
 from transaction import get_transactions_table
 
 
@@ -57,8 +70,11 @@ def _handle(event):
     existing = table.get_item(
         Key={"email": subscription.email, "subscriptionId": subscription.subscriptionId}
     ).get("Item")
-    if not existing:
+    if not existing or existing.get("status") == SubscriptionStatus.DELETED.value:
         return json_response(404, {"message": "Subscription not found"})
+
+    if existing.get("createdAt"):
+        subscription.createdAt = msgspec.convert(existing["createdAt"], datetime)
 
     if subscription.categories != (existing.get("categories") or []):
         # Before saving the subscription: if this fails partway, the stored
@@ -68,7 +84,8 @@ def _handle(event):
         )
         print(f"Category cascade for subscription {subscription.subscriptionId}: {updated} transactions updated")
 
-    put_subscription(table, subscription)
+    if not replace_subscription(table, subscription):
+        return json_response(404, {"message": "Subscription not found"})  # deleted meanwhile
     return json_response(200, msgspec.to_builtins(subscription))
 
 

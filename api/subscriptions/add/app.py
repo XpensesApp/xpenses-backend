@@ -5,6 +5,9 @@ Creates a new subscription. Protected by the Cognito Lambda Authorizer —
 `email` comes from the verified token (requestContext.authorizer.email), not
 from the request body, so a caller can only ever create subscriptions for
 themselves. Any "email" in the body is ignored/overwritten.
+
+The insert never overwrites: a body carrying the subscriptionId of an
+existing (or deleted) subscription gets 409 instead of replacing it.
 """
 import json
 import traceback
@@ -12,7 +15,7 @@ import traceback
 import msgspec
 
 from http_utils import get_authenticated_email, json_response
-from subscription import get_subscriptions_table, parse_subscription, put_subscription
+from subscription import create_subscription, get_subscriptions_table, parse_subscription
 
 
 def lambda_handler(event, context):
@@ -33,8 +36,8 @@ def _handle(event):
     except (json.JSONDecodeError, msgspec.ValidationError) as exc:
         return json_response(400, {"message": f"Invalid subscription: {exc}"})
 
-    table = get_subscriptions_table()
-    put_subscription(table, subscription)
+    if not create_subscription(get_subscriptions_table(), subscription):
+        return json_response(409, {"message": f"Subscription '{subscription.subscriptionId}' already exists"})
 
     return json_response(201, msgspec.to_builtins(subscription))
 

@@ -1390,7 +1390,7 @@
                 "subscriptions"
               ]
             },
-            "description": "201 on success (full Subscription object, owner is whoever authToken belongs to). 400 with {\"message\": \"Invalid subscription: ...\"} on missing/invalid fields. Omit \"amount\" entirely for a variable-amount subscription (e.g. an electricity bill). 401 if authToken is missing/invalid/expired."
+            "description": "201 on success (full Subscription object, owner is whoever authToken belongs to). 400 with {\"message\": \"Invalid subscription: ...\"} on missing/invalid fields, including \"status\": \"deleted\" (use Delete Subscription). 409 if the body carries a subscriptionId that's already taken, deleted subscriptions included; leave it out to get a new one. Omit \"amount\" entirely for a variable-amount subscription (e.g. an electricity bill). 401 if authToken is missing/invalid/expired."
           },
           "response": []
         },
@@ -1463,7 +1463,7 @@
                 "subscriptions"
               ]
             },
-            "description": "200 with {\"subscriptions\": [...]} for whoever authToken belongs to, newest first (sorted by createdAt). 401 if authToken is missing/invalid/expired."
+            "description": "200 with {\"subscriptions\": [...]} for whoever authToken belongs to, newest first (sorted by createdAt). Deleted subscriptions are left out. 401 if authToken is missing/invalid/expired."
           },
           "response": []
         },
@@ -1506,7 +1506,7 @@
                 "subscriptions"
               ]
             },
-            "description": "Full replace — run 'Create Subscription' first so {{subscriptionId}} is populated. Changing categories cascades: every transaction linked to the subscription (e.g. the one from 'Record Subscription Payment'), pending or settled, gets the new categories. Omitting categories means [] and cascades too. 200 with the updated Subscription. 400 if subscriptionId is missing/invalid. 404 if no matching item exists for this token's owner. 401 if authToken is missing/invalid/expired."
+            "description": "Full replace — run 'Create Subscription' first so {{subscriptionId}} is populated. createdAt is the exception: the stored one is always kept, so editing or pausing doesn't move the subscription in List Subscriptions. Changing categories cascades: every transaction linked to the subscription (e.g. the one from 'Record Subscription Payment'), pending or settled, gets the new categories. Omitting categories means [] and cascades too. 200 with the updated Subscription. 400 if subscriptionId is missing/invalid. 404 if no matching item exists for this token's owner, or it was deleted. 401 if authToken is missing/invalid/expired."
           },
           "response": []
         },
@@ -1541,7 +1541,7 @@
                 }
               ]
             },
-            "description": "Run 'Create Subscription' first so the query param is populated. 200 with {\"message\": \"Subscription deleted\"}. 400 if the param is missing. 404 if no matching item exists for this token's owner. 401 if authToken is missing/invalid/expired."
+            "description": "Soft delete — run 'Create Subscription' first so the query param is populated. The subscription stays in the table with status \"deleted\": List Subscriptions stops showing it, the daily job stops billing it, and the transactions it generated keep their subscriptionId. 200 with {\"message\": \"Subscription deleted\"}. 400 if the param is missing. 404 if no matching item exists for this token's owner, or it's already deleted (run it twice to see). 401 if authToken is missing/invalid/expired."
           },
           "response": []
         }

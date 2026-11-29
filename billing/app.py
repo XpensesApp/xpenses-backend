@@ -4,7 +4,8 @@
 Triggered by an EventBridge scheduled rule (once a day). Converts every
 ACTIVE subscription whose billingDay matches today's day-of-month into a
 pending Transaction, skipping subscriptions that have already expired
-(endDate in the past).
+(endDate in the past). Disabled and deleted subscriptions never match the
+index query.
 
 Idempotent: generate_transaction_from_subscription builds a deterministic
 transactionId (subscriptionId + date), and the insert is conditional, so a

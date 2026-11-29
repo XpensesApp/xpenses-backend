@@ -3,7 +3,7 @@ import enum
 import os
 import uuid
 from datetime import date as date_
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Optional
 
@@ -18,6 +18,12 @@ from transaction import Transaction, TransactionType
 class SubscriptionStatus(str, enum.Enum):
     ACTIVE = "active"
     DISABLED = "disabled"
+    # Soft delete, set only by DELETE /subscriptions (parse_subscription
+    # rejects it from clients). The item stays in the table, with a
+    # `deletedAt` attribute, so its linked transactions keep pointing at it;
+    # it's hidden from GET, can't be edited or linked anew, and is never
+    # billed because the daily job only queries status == "active".
+    DELETED = "deleted"
 
 
 class Subscription(msgspec.Struct):
@@ -53,8 +59,15 @@ def decode_subscription(data: bytes | str) -> Subscription:
 
 
 def parse_subscription(data: dict) -> Subscription:
-    """Validate + convert an already-parsed dict (e.g. an API Gateway body) into a Subscription."""
-    return msgspec.convert(data, type=Subscription)
+    """Validate + convert an already-parsed dict (e.g. an API Gateway body) into a Subscription.
+
+    For client input: status "deleted" is rejected, since only
+    DELETE /subscriptions may set it.
+    """
+    subscription = msgspec.convert(data, type=Subscription)
+    if subscription.status == SubscriptionStatus.DELETED:
+        raise msgspec.ValidationError("status 'deleted' can't be set directly; use DELETE /subscriptions")
+    return subscription
 
 
 def parse_subscription_item(item: dict) -> Subscription:
@@ -63,11 +76,12 @@ def parse_subscription_item(item: dict) -> Subscription:
     Unlike parse_subscription (for client-supplied JSON-shaped dicts), this
     coerces DynamoDB-native types boto3 hands back for Number attributes —
     e.g. billingDay comes back as Decimal, not int — before validating.
+    Stored items may be soft-deleted, so status "deleted" is accepted here.
     """
     coerced = dict(item)
     if "billingDay" in coerced:
         coerced["billingDay"] = int(coerced["billingDay"])
-    return parse_subscription(coerced)
+    return msgspec.convert(coerced, type=Subscription)
 
 
 def encode_subscription(subscription: Subscription) -> bytes:
@@ -84,7 +98,7 @@ def encode_subscription(subscription: Subscription) -> bytes:
 #
 # GSI "BillingDayStatusIndex" (ProjectionType: ALL):
 #   PK: billingDay (Number, 1-31)
-#   SK: status (String: "active"/"disabled")
+#   SK: status (String: "active"/"disabled"/"deleted")
 #
 #   The main table is partitioned by email, which doesn't help the daily batch
 #   job that needs "every subscription across every user due today" — that's
@@ -104,24 +118,89 @@ def get_subscriptions_table():
     return dynamodb.Table(table_name)
 
 
-def put_subscription(table, subscription: Subscription) -> None:
-    """Write a subscription to DynamoDB."""
+def _to_item(subscription: Subscription) -> dict:
     item = msgspec.structs.asdict(subscription)
     # DynamoDB has no native date/datetime/enum type.
     item["createdAt"] = subscription.createdAt.isoformat()
     item["endDate"] = subscription.endDate.isoformat() if subscription.endDate else None
     item["type"] = subscription.type.value
     item["status"] = subscription.status.value
-    table.put_item(Item=item)
+    return item
+
+
+def put_subscription(table, subscription: Subscription) -> None:
+    """Write a subscription to DynamoDB."""
+    table.put_item(Item=_to_item(subscription))
+
+
+def create_subscription(table, subscription: Subscription) -> bool:
+    """Insert a new subscription; False if its subscriptionId is already taken.
+
+    Never overwrites, so a client-supplied subscriptionId can't replace an
+    existing subscription or bring a deleted one back.
+    """
+    try:
+        table.put_item(Item=_to_item(subscription), ConditionExpression="attribute_not_exists(subscriptionId)")
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
+
+
+def replace_subscription(table, subscription: Subscription) -> bool:
+    """Replace a stored subscription; False if it's missing or deleted.
+
+    The condition closes the gap between an edit's read and this write: a
+    subscription deleted in between stays deleted instead of coming back.
+    """
+    try:
+        table.put_item(
+            Item=_to_item(subscription),
+            ConditionExpression="attribute_exists(subscriptionId) AND #status <> :deleted",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":deleted": SubscriptionStatus.DELETED.value},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
+
+
+def soft_delete_subscription(table, email: str, subscription_id: str) -> bool:
+    """Mark a subscription deleted (see SubscriptionStatus.DELETED); False if it's missing or already deleted.
+
+    Only `status` and `deletedAt` change. The rest of the item, and every
+    transaction linked to it, stays as it was.
+    """
+    try:
+        table.update_item(
+            Key={"email": email, "subscriptionId": subscription_id},
+            UpdateExpression="SET #status = :deleted, #deletedAt = :now",
+            ConditionExpression="attribute_exists(subscriptionId) AND #status <> :deleted",
+            ExpressionAttributeNames={"#status": "status", "#deletedAt": "deletedAt"},
+            ExpressionAttributeValues={
+                ":deleted": SubscriptionStatus.DELETED.value,
+                ":now": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
 
 
 def subscription_exists(email: str, subscription_id: str) -> bool:
-    """Whether the user has a subscription with this id."""
+    """Whether the user has a subscription with this id that isn't deleted."""
     result = get_subscriptions_table().get_item(
         Key={"email": email, "subscriptionId": subscription_id},
-        ProjectionExpression="subscriptionId",
+        ProjectionExpression="#status",
+        ExpressionAttributeNames={"#status": "status"},
     )
-    return "Item" in result
+    item = result.get("Item")
+    return item is not None and item.get("status") != SubscriptionStatus.DELETED.value
 
 
 # ---------- Linked transactions ----------

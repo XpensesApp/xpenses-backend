@@ -4,13 +4,15 @@
 Lists all subscriptions for the authenticated user, newest first. Protected
 by the Cognito Lambda Authorizer — `email` comes from the verified token
 (requestContext.authorizer.email), no query parameter needed anymore.
+Deleted subscriptions (soft-deleted, see SubscriptionStatus.DELETED) are
+left out.
 """
 import traceback
 
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 
 from http_utils import get_authenticated_email, json_response
-from subscription import get_subscriptions_table
+from subscription import SubscriptionStatus, get_subscriptions_table
 
 
 def lambda_handler(event, context):
@@ -27,11 +29,23 @@ def _handle(event):
     email = get_authenticated_email(event)
 
     table = get_subscriptions_table()
-    result = table.query(KeyConditionExpression=Key("email").eq(email))
+    # Deleted items stay in the partition for good, so follow LastEvaluatedKey
+    # rather than trusting one page to hold everything.
+    items = []
+    kwargs = {
+        "KeyConditionExpression": Key("email").eq(email),
+        "FilterExpression": Attr("status").ne(SubscriptionStatus.DELETED.value),
+    }
+    while True:
+        result = table.query(**kwargs)
+        items.extend(result.get("Items", []))
+        if "LastEvaluatedKey" not in result:
+            break
+        kwargs["ExclusiveStartKey"] = result["LastEvaluatedKey"]
 
     # Unlike Transaction's sk, subscriptionId isn't date-prefixed, so newest-first
     # sorting is done here rather than via ScanIndexForward on the base table.
-    items = sorted(result.get("Items", []), key=lambda item: item["createdAt"], reverse=True)
+    items.sort(key=lambda item: item["createdAt"], reverse=True)
 
     return json_response(200, {"subscriptions": items})
 

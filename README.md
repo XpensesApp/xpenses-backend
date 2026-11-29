@@ -81,11 +81,11 @@ Server-managed fields are ignored when a client sends them, and clients can neve
 | `billingDay` | int (1-31) | day of month a pending `Transaction` is generated |
 | `type` | `TransactionType` enum | reused from `transaction.py` — a salary is an income subscription; `TRANSFER` is rejected (subscriptions have no accounts) |
 | `affectsBalance` | bool | |
-| `status` | `SubscriptionStatus` enum | `ACTIVE` / `DISABLED` |
+| `status` | `SubscriptionStatus` enum | `ACTIVE` / `DISABLED` / `DELETED` (`DELETED` is set only by `DELETE /subscriptions`, see "Soft delete" below; clients get `400` if they send it) |
 | `subscriptionId` | str | auto (uuid4), table SK |
 | `amount` | Decimal? | unset = variable/unknown (e.g. electricity) until billed |
 | `categories` | list[str] | defaults to `[]` |
-| `createdAt` | datetime | defaults to now |
+| `createdAt` | datetime | set on create; `PUT` always keeps the stored value |
 | `endDate` | date? | optional expiration |
 
 **Table key schema:** PK = `email`, SK = `subscriptionId` (plain, not composite — no in-partition ordering is needed for "list a user's subscriptions"). GSI `BillingDayStatusIndex` (PK=`billingDay`, SK=`status`, projects all attributes) serves the cross-user daily-billing lookup — `Query(billingDay=today, status=active)` — independent of the base table's own keys.
@@ -93,6 +93,8 @@ Server-managed fields are ignored when a client sends them, and clients can neve
 `generate_transaction_from_subscription(subscription, billing_date)` (in `subscription.py`) converts a subscription into its pending `Transaction`: carries over `amount` (or `Decimal("0")` if unset), always `pending=True`, and builds a **deterministic** `transactionId` (`f"{subscriptionId}-{date}"`) so reprocessing the same subscription/date hits the same key, and the job's conditional insert skips it rather than duplicating or overwriting it (which would clobber a bill the user already settled). This is the idempotency mechanism the daily billing job relies on.
 
 **Linked transactions.** `Transaction.subscriptionId` links a transaction to a subscription: the daily job sets it on every bill, and the user can set it on any transaction through `POST`/`PUT /transactions` (e.g. a subscription payment recorded by hand, on any date, as many per billing cycle as they like). Manual ones get random ids, so they never collide with the job's deterministic ones, and the job keeps billing as usual. Changing a subscription's `categories` cascades: `cascade_categories` overwrites `categories` on every linked transaction, pending or settled, hand-edited ones included. It writes only that attribute (balances and statements are unaffected) and skips any item unlinked or deleted meanwhile. The link isn't a key, so `linked_transactions` reads the user's whole Transactions partition with a filter; a GSI on `subscriptionId` would serve it if that ever gets hot. Deleting a subscription leaves its transactions' links in place.
+
+**Soft delete.** `DELETE /subscriptions` never removes the item: `soft_delete_subscription` sets `status` to `deleted` and adds a `deletedAt` timestamp (UTC), and nothing else changes, so the transactions it generated keep pointing at it. A deleted subscription is gone everywhere else: `GET` filters it out, `PUT` and a repeated `DELETE` answer `404`, linking a transaction to it for the first time is `400` (a link that's already there stays valid), and the daily job never bills it because it only queries `status == active`. `PUT` writes with a condition (`replace_subscription`), so a delete that lands between its read and its write isn't undone, and `POST` never overwrites (`create_subscription`), so reusing the id of a deleted subscription gets `409`. `parse_subscription` rejects `deleted` from clients; `parse_subscription_item` accepts it, so stored items always parse. `deletedAt` isn't a `Subscription` field: deleted items are never returned, so API responses keep the same shape.
 
 ## Endpoints
 
@@ -106,7 +108,7 @@ Server-managed fields are ignored when a client sends them, and clients can neve
 
 Create/update/delete also update the referenced accounts atomically (see `Account` above): `400` if an `accountId`/`targetAccountId` doesn't exist, `409` on update/delete if the transaction changed concurrently.
 
-`subscriptionId` is optional on create and update; `PUT` sets, changes or removes it (null or omitted = unlinked). `400` if a new or changed `subscriptionId` isn't one of the caller's subscriptions. A link kept unchanged on `PUT` is accepted even if its subscription was deleted.
+`subscriptionId` is optional on create and update; `PUT` sets, changes or removes it (null or omitted = unlinked). `400` if a new or changed `subscriptionId` isn't one of the caller's subscriptions, or belongs to a deleted one. A link kept unchanged on `PUT` is accepted even if its subscription was deleted.
 
 **Accounts CRUD** (`api/accounts/{add,get,edit,delete}`) — **protected** by `CognitoAuthorizer`, same rule as Transactions:
 - `POST /accounts` — create (server generates `accountId`; `balance` starts at `openingBalance`)
@@ -116,10 +118,10 @@ Create/update/delete also update the referenced accounts atomically (see `Accoun
 - `PUT /accounts/preferred` (`{"accountId": ...}`; `"default"` resets) — set the preferred account; `404` if it doesn't exist
 
 **Subscriptions CRUD** (`api/subscriptions/{add,get,edit,delete}`) — **protected** by `CognitoAuthorizer` too, same rule as Transactions:
-- `POST /subscriptions` — create
-- `GET /subscriptions` — list the caller's own records, newest first
-- `PUT /subscriptions` (needs original `subscriptionId`) — full-replace update. If `categories` changed, every linked transaction gets the new categories first (see "Linked transactions"), so a retry after a partial failure finishes the cascade. The response is still just the subscription
-- `DELETE /subscriptions?subscriptionId=` — delete
+- `POST /subscriptions` — create (`409` if a client-supplied `subscriptionId` is already taken, deleted ones included)
+- `GET /subscriptions` — list the caller's own records, newest first, deleted ones left out
+- `PUT /subscriptions` (needs original `subscriptionId`) — full-replace update, except `createdAt`: the stored one is kept and any in the body is ignored, so edits and pauses don't reorder the list. `404` if the subscription is missing or deleted. If `categories` changed, every linked transaction gets the new categories first (see "Linked transactions"), so a retry after a partial failure finishes the cascade. The response is still just the subscription
+- `DELETE /subscriptions?subscriptionId=` — soft delete (see "Soft delete"); `404` if it's missing or already deleted
 
 Open CORS on every route, `/auth/sync` included: any origin (`*`) and any method. The preflight lists the allowed headers (`Authorization`, `Content-Type`) instead of `*`, because the wildcard doesn't cover `Authorization` (Fetch spec). Add any new request header the frontend sends to `XpensesApi`'s `Cors.AllowHeaders`.
 
@@ -163,7 +165,7 @@ It reuses the exact same verification `auth/sync` does inline (`cognito_auth.py`
 
 ## Daily Billing Job
 
-`billing/app.py` (`DailyBillingFunction`) runs on an EventBridge schedule (`cron(0 6 * * ? *)` — 06:00 UTC, adjust in `template.yaml` to taste). Each run: `Query`s `BillingDayStatusIndex` for `billingDay == today`, `status == active` (paginated), skips anything already `endDate`-expired, and inserts a pending `Transaction` for everything else via `generate_transaction_from_subscription` + `create_transaction`. A transaction that already exists for that subscription/date is left untouched and counted in `alreadyBilled`. Safe to re-invoke for the same day (idempotent) or a past day for backfill — pass `{"date": "YYYY-MM-DD"}` as the event payload to override "today". Returns/logs a `{date, created, alreadyBilled, skippedExpired, failed}` summary; a single malformed subscription is caught and counted in `failed` rather than aborting the whole run.
+`billing/app.py` (`DailyBillingFunction`) runs on an EventBridge schedule (`cron(0 6 * * ? *)` — 06:00 UTC, adjust in `template.yaml` to taste). Each run: `Query`s `BillingDayStatusIndex` for `billingDay == today`, `status == active` (paginated; disabled and deleted subscriptions never match), skips anything already `endDate`-expired, and inserts a pending `Transaction` for everything else via `generate_transaction_from_subscription` + `create_transaction`. A transaction that already exists for that subscription/date is left untouched and counted in `alreadyBilled`. Safe to re-invoke for the same day (idempotent) or a past day for backfill — pass `{"date": "YYYY-MM-DD"}` as the event payload to override "today". Returns/logs a `{date, created, alreadyBilled, skippedExpired, failed}` summary; a single malformed subscription is caught and counted in `failed` rather than aborting the whole run.
 
 ## Getting a Test Token
 

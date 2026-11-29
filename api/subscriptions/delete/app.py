@@ -4,13 +4,16 @@
 Deletes a subscription. Protected by the Cognito Lambda Authorizer — `email`
 comes from the verified token (requestContext.authorizer.email), not the
 query string, so a caller can only ever delete their own subscriptions.
+
+The delete is soft (see SubscriptionStatus.DELETED): the item stays in the
+table with status "deleted" and a `deletedAt`, and the transactions linked
+to it keep their subscriptionId. A subscription that's missing or already
+deleted answers 404.
 """
 import traceback
 
-from botocore.exceptions import ClientError
-
 from http_utils import get_authenticated_email, json_response
-from subscription import get_subscriptions_table
+from subscription import get_subscriptions_table, soft_delete_subscription
 
 
 def lambda_handler(event, context):
@@ -31,16 +34,8 @@ def _handle(event):
     if not subscription_id:
         return json_response(400, {"message": "Missing required query parameter: subscriptionId"})
 
-    table = get_subscriptions_table()
-    try:
-        table.delete_item(
-            Key={"email": email, "subscriptionId": subscription_id},
-            ConditionExpression="attribute_exists(subscriptionId)",
-        )
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return json_response(404, {"message": "Subscription not found"})
-        raise
+    if not soft_delete_subscription(get_subscriptions_table(), email, subscription_id):
+        return json_response(404, {"message": "Subscription not found"})
 
     return json_response(200, {"message": "Subscription deleted"})
 
